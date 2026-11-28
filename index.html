@@ -52,6 +52,7 @@
   .wgrow{display:flex;gap:6px;margin-top:6px} .wgrow input{flex:1;min-width:0}
   .wgerr{color:#e8433c;font-size:13px;margin-top:4px}
   .linkbtn{background:none;border:none;color:var(--accent);font-weight:600;padding:8px 0 0;font-size:14px}
+  .day .conf{font-size:12px;color:var(--muted);margin-top:2px}
   .wgsrc{font-size:12px;color:var(--muted);margin-top:8px}
   .wgload{padding:16px;text-align:center;color:#5d6d78;font-size:14px}
   .bigwind{display:flex;align-items:center;gap:12px}
@@ -364,6 +365,8 @@ async function load(){
     const calib = spot.metar && !wgOk ? applyCalibrationWG(wr, spot.metar) : null;
     const taf = (spot.metar && Array.isArray(tafAll)) ? tafAll.filter(x=>x.icaoId===spot.metar).sort((a,b)=>(b.issueTime||0)-(a.issueTime||0))[0]||null : null;
     state.data = {spot, w:wr, m:mr, metar, taf, calib, loadedAt:new Date()};
+    saveBase();
+    loadSpread(spot).then(sp=>{ if(sp && state.data && state.data.spot===spot){ state.data.spread=sp; if(state.view==="fc") render(); } });
     render();
     if(spot.metar){ refreshMetar(); refreshTaf(); }
     if(wgId && wgC){ loadWG(wgId).then(j=>{ if(j && state.data && state.data.spot===spot && mergeWG(state.data.w, j)){
@@ -454,7 +457,9 @@ function applyCalibrationWG(wr, code){
   const info = {n:S.length, days:nDays, need:CAL_NEED_N, needDays:CAL_NEED_DAYS, key:"kn", applied:false, sectors:{}};
   if(!state.calibOn){ info.off=true; return info; }
   if(S.length < CAL_NEED_N || nDays < CAL_NEED_DAYS) return info;
-  const W = calDelta(S,"fs","os"), G = calDelta(S,"fg","og");
+  const W = calDelta(S,"fs","os");
+  // Ráfagas: el METAR sólo las informa cuando superan al viento medio en 10 kn o más, así que no sirve
+  // para saber si el modelo exagera las ráfagas. Nunca se bajan: sólo suben lo mismo que el viento.
   // ajuste extra por dirección, sólo si esa dirección tiene muchos datos de varios días
   const sectAdj = {};
   for(let k=0;k<8;k++){
@@ -463,16 +468,23 @@ function applyCalibrationWG(wr, code){
   }
   const clamp = d => Math.max(-CAL_MAX_DOWN, Math.min(CAL_MAX_UP, d));
   const H = wr.hourly;
+  const raw = H.wind_speed_10m.slice();
   H.wind_speed_10m = H.wind_speed_10m.map((v,i)=>{ if(v==null) return v;
     const d = clamp(W.at(v) + (sectAdj[SECT(H.wind_direction_10m[i])]||0));
     return Math.max(0, v + d * Math.min(1, v/3));   // con calma pronosticada casi no se toca
   });
   H.wind_gusts_10m = H.wind_gusts_10m.map((v,i)=>{ if(v==null) return v;
-    const g = Math.max(0, v + clamp(G.at(v)) * Math.min(1, v/3));
-    return Math.max(g, H.wind_speed_10m[i]);
+    const up = (raw[i]!=null && H.wind_speed_10m[i]!=null) ? Math.max(0, H.wind_speed_10m[i]-raw[i]) : 0;
+    return Math.max(v + up, H.wind_speed_10m[i]);
   });
-  info.applied = true; info.all = W.all; info.gall = G.all;
+  info.applied = true; info.all = W.all;
   return info;
+}
+function ncText(){
+  const n = state.data && state.data.nc; if(!n || Math.abs(n.diff)<2) return "";
+  const hh = n.until.slice(11,13), ob = n.obs;
+  const t = new Date(ob.obsTime*1000).toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit",hour12:false,timeZone:TZ});
+  return `Hasta las ${hh} h el pronóstico se ajusta con lo medido a las ${t} (${Math.round(ob.spd)} kn${typeof ob.dir==="number"?" "+card(ob.dir):""}; el modelo daba ${Math.round(n.fc0)}).`;
 }
 function calibText(c){
   if(!c) return "";
@@ -481,7 +493,7 @@ function calibText(c){
     if(!c.applied) return `Aprendiendo del aeropuerto: ${c.n} mediciones de ${c.days} ${c.days===1?"día":"días"}. Empieza a corregir con ${c.need} mediciones de al menos ${c.needDays} días distintos.`;
     const f = d => `${d>=0?"se queda corto":"se pasa"} ${Math.abs(d).toFixed(0)} kn`;
     const parts = Object.entries(c.sectors).sort((a,b)=>b[1].n-a[1].n).slice(0,2).map(([k,v])=>`con viento del ${SECT_ES[k]} ${f(v.d)}`);
-    return `Pronóstico corregido con ${c.n} mediciones de ${c.days} días. En general el modelo ${f(c.all)} en el viento y ${f(c.gall)} en las ráfagas${parts.length?"; "+parts.join(", "):""}.`;
+    return `Pronóstico corregido con ${c.n} mediciones de ${c.days} días. En general el modelo ${f(c.all)}${parts.length?"; "+parts.join(", "):""}. Las ráfagas suben lo mismo que el viento; nunca se bajan.`;
   }
   if(!c.applied) return `Aprendiendo del aeropuerto: ${c.n} de ${c.need} mediciones para empezar a corregir el pronóstico.`;
   const parts = Object.entries(c.sectors).sort((a,b)=>b[1].n-a[1].n).slice(0,3)
@@ -702,8 +714,61 @@ function toggleSpeak(){
 }
 
 // ---------- render ----------
+// ---- Ajuste de las próximas horas con el METAR de ahora (nowcast) ----
+// Si lo medido ahora difiere del pronóstico, las próximas horas se corren hacia lo medido;
+// el ajuste es completo en la hora del METAR y se diluye hasta desaparecer a las NC_HOURS horas.
+const NC_HOURS = 3;   // corto: así se sigue viendo a qué hora entra el viento pronosticado
+function saveBase(){
+  const H = state.data && state.data.w && state.data.w.hourly; if(!H) return;
+  state.data.base = {s:H.wind_speed_10m.slice(), g:H.wind_gusts_10m.slice(), d:H.wind_direction_10m.slice()};
+}
+function applyNowcast(){
+  const D = state.data; if(!D || !D.base) return;
+  const H = D.w.hourly, B = D.base;
+  H.wind_speed_10m = B.s.slice(); H.wind_gusts_10m = B.g.slice(); H.wind_direction_10m = B.d.slice();
+  D.nc = null;
+  const M = D.metar;
+  if(!M || typeof M.spd!=="number" || !(M.ageMin<=90) || !M.obsTime) return;
+  const off = (typeof D.w.utc_offset_seconds==="number") ? D.w.utc_offset_seconds : -10800;
+  const ts = H.time.map(t=>Date.parse(t+":00Z")/1000-off);
+  let k = ts.findIndex(x=>x>M.obsTime); if(k<=0) return;
+  const f = (M.obsTime-ts[k-1])/3600;
+  const fc0 = B.s[k-1]!=null && B.s[k]!=null ? B.s[k-1]+(B.s[k]-B.s[k-1])*f : null; if(fc0==null) return;
+  const diff = M.spd - fc0;
+  let last = -1;
+  for(let i=k-1;i<ts.length;i++){
+    const ah = (ts[i]-M.obsTime)/3600; if(ah<=-1) continue;   // la hora en curso también se ajusta
+    const w = ah<0 ? 1 : 1 - ah/NC_HOURS; if(w<=0) break;
+    if(B.s[i]==null) continue;
+    H.wind_speed_10m[i] = Math.max(0, B.s[i] + diff*w);
+    if(B.g[i]!=null) H.wind_gusts_10m[i] = Math.max(H.wind_speed_10m[i], B.g[i] + diff*w, M.gst ? M.gst*w : 0);
+    if(typeof M.dir==="number" && M.spd>=4 && B.d[i]!=null){
+      const a=B.d[i], dd=((M.dir-a+540)%360)-180; H.wind_direction_10m[i]=(a+dd*w*0.8+360)%360;
+    }
+    last = i;
+  }
+  if(last>=0) D.nc = {obs:M, fc0, diff, until:H.time[last]};
+}
+// ---- Confianza: cuánto coinciden 5 modelos (en Ushuaia, nov 2026: desvío <2 kn → 13 % de errores grandes; ≥4 kn → 41 %)
+const SPREAD_MODELS = ["gem_seamless","icon_seamless","ecmwf_ifs","ukmo_seamless","gfs_seamless"];
+async function loadSpread(spot){
+  try{
+    const u = new URL("https://api.open-meteo.com/v1/forecast");
+    Object.entries({latitude:spot.lat, longitude:spot.lon, hourly:"wind_speed_10m", wind_speed_unit:"kn", timezone:TZ, forecast_days:10, models:SPREAD_MODELS.join(",")})
+      .forEach(([k,v])=>u.searchParams.set(k,v));
+    const j = await (await fetch(u)).json(); const H = j && j.hourly; if(!H || !H.time) return null;
+    const cols = SPREAD_MODELS.map(m=>H["wind_speed_10m_"+m]).filter(Array.isArray);
+    if(cols.length<3) return null;
+    const sd = H.time.map((_,i)=>{ const v=cols.map(c=>c[i]).filter(x=>x!=null); if(v.length<3) return null;
+      const mu=v.reduce((a,b)=>a+b,0)/v.length; return Math.sqrt(v.reduce((a,b)=>a+(b-mu)**2,0)/v.length); });
+    return {time:H.time, sd};
+  }catch(e){ return null; }
+}
+const confLevel = sd => sd==null ? null : sd<2 ? {c:"#3fbf5f", t:"confiable"} : sd<4 ? {c:"#e6c229", t:"regular"} : {c:"#e5533d", t:"dudoso"};
+function spreadAt(t){ const S=state.data&&state.data.spread; if(!S) return null; const i=S.time.indexOf(t); return i<0?null:S.sd[i]; }
 function render(){
   try{ logWGObs(); }catch(e){}
+  try{ applyNowcast(); }catch(e){}
   const {spot,w,m} = state.data;
   const H = w.hourly, times = H.time;
   const days = w.daily.time;
@@ -807,10 +872,13 @@ function render(){
     times.forEach((t,i)=>{ if(t.slice(0,10)!==d) return; const mm=minsOf(t); if(mm<sr||mm>ss) return;
       const v=H.wind_speed_10m[i]; if(v>mx){mx=v;mxd=H.wind_direction_10m[i];} if(ok(v)) good++; });
     const dExt = ext.filter(e=>e.t.slice(0,10)===d);
+    const sds = times.map((t,i)=>{ if(t.slice(0,10)!==d) return null; const mm=minsOf(t); return (mm<sr||mm>ss)?null:spreadAt(t); }).filter(x=>x!=null);
+    const cf = sds.length ? confLevel(sds.reduce((a,b)=>a+b,0)/sds.length) : null;
     html += `<button class="day ${di===state.day?"sel":""}" data-day="${di}">
       <div class="d">${fmtDay(d,di)}</div>
       <div class="w" style="background:${windColor(mx)};color:${textOn(mx)}">${r0(mx)} kn ${card(mxd)}</div>
       <div class="go" style="color:${good?"var(--ok)":"var(--muted)"}">${good?`${good} h navegables`:"sin ventana"}</div>
+      ${cf?`<div class="conf"><span style="color:${cf.c}">●</span> ${cf.t}</div>`:""}
       ${dExt.length?`<div class="h">${dExt.filter(e=>e.hi).map(e=>"▲"+hhmm(e.t)).join(" ")}</div>`:""}
     </button>`;
   });
@@ -857,6 +925,7 @@ function render(){
     ${row("Hora", i=>`<td class="${cls(i)}">${times[i].slice(11,13)}</td>`, 'class="hr"')}
     ${row("Viento kn", i=>{const v=H.wind_speed_10m[i]; return `<td class="wv ${cls(i)}" style="background:${windColor(v)};color:${textOn(v)}">${r0(v)}</td>`})}
     ${row("Ráfagas kn", i=>{const v=H.wind_gusts_10m[i]; return `<td class="wv ${cls(i)}" style="background:${windColor(v)};color:${textOn(v)}">${r0(v)}</td>`})}
+    ${state.data.spread?row("Confianza", i=>{const c=confLevel(spreadAt(times[i])); return `<td class="${cls(i)}" title="${c?c.t:""}">${c?`<span style="color:${c.c};font-size:16px">●</span>`:"·"}</td>`}):""}
     ${row("Dirección", i=>`<td class="${cls(i)}">${arrowSvg(H.wind_direction_10m[i])}<div style="font-size:11px">${card(H.wind_direction_10m[i])}</div></td>`)}
     ${row("Temp °C", i=>`<td class="${cls(i)}">${r0(H.temperature_2m[i])}</td>`)}
     ${row("Sensación", i=>`<td class="${cls(i)}">${r0(H.apparent_temperature[i])}</td>`)}
@@ -866,6 +935,7 @@ function render(){
     ${tideH?row("Marea m", i=>{const v=tideAt(times[i]); return `<td class="${cls(i)}">${v==null?"–":v.toFixed(1)}</td>`}):""}
   </table></div>
   <div class="legend">${[0,5,8,11,14,17,20,23,27,31,36,42].map(k=>`<span style="background:${windColor(k)};color:${textOn(k)}">${k}+</span>`).join("")}</div>
+  ${ncText()?`<div class="note">⏱ ${ncText()}</div>`:""}
   ${state.data.calib?`<div class="note">📐 ${calibText(state.data.calib)}</div>`:""}
   <div class="note">☀️ Sale ${hhmm(w.daily.sunrise[state.day])} · se pone ${hhmm(w.daily.sunset[state.day])} h. Las horas de noche se ven más claras.</div>
   </section>`;
@@ -1473,9 +1543,13 @@ async function fetchMetarLive(url){
   try{ return await Promise.any(PROXIES.map(one)); }catch(e){ return null; }
 }
 async function getTafData(){
-  let j = await loadLocalJSON("taf.json");
+  // primero el servidor propio (TAF en vivo); GitHub (taf.json) queda de respaldo
   const issued = a => Array.isArray(a)&&a.length ? Math.max(...a.map(t=>typeof t.issueTime==="number"?t.issueTime*1000:Date.parse(t.issueTime)||0)) : 0;
-  if(Date.now()-issued(j) > 4*3600*1000){ const live = (await fetchFromWorker("taf")) || (await fetchMetarLive(AW_TAF)); if(live && issued(live) > issued(j)) j = live; }
+  const w = await fetchFromWorker("taf");
+  if(w){ try{ localStorage.setItem("vmtdf_tafcache", JSON.stringify(w)); }catch(e){} return w; }
+  let j = await loadLocalJSON("taf.json");
+  try{ const c = JSON.parse(localStorage.getItem("vmtdf_tafcache")||"null"); if(c && issued(c) > issued(j)) j = c; }catch(e){}
+  if(Date.now()-issued(j) > 4*3600*1000){ const live = await fetchMetarLive(AW_TAF); if(live && issued(live) > issued(j)) j = live; }
   return j;
 }
 function newestAgeMin(arr){ if(!Array.isArray(arr)||!arr.length) return Infinity; return (Date.now()/1000-Math.max(...arr.map(o=>o.obsTime||0)))/60; }
@@ -1508,6 +1582,7 @@ async function refreshMetar(){
 function startAutoRefresh(){
   clearInterval(MV.timer);
   MV.timer = setInterval(()=>{ if(document.visibilityState==="visible") refreshMetar(); }, 3*60*1000);   // cada 3 minutos
+  setInterval(()=>{ if(document.visibilityState==="visible" && state.data && state.data.spot.metar) refreshTaf(); }, 30*60*1000);   // TAF: cada 30 minutos
   setInterval(()=>{ if(document.visibilityState==="visible") load(); }, 60*60*1000);                      // pronóstico: cada 1 hora
   setInterval(()=>{ if(state.view==="metar") renderMetarTab(); }, 60*1000);                              // reloj "hace X min"
 }
