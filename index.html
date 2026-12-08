@@ -172,7 +172,9 @@
     #smap{height:200px}
   }
   .mpanel{background:#0b57a8;color:#fff;border-radius:16px;padding:12px}
-  .mhead{display:flex;align-items:center;gap:6px;background:#0a4787;border-radius:12px;padding:6px}
+  .mhead{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:#0a4787;border-radius:12px;padding:6px}
+  .mhead select{flex:1 1 100% !important;padding:6px 4px}
+  .mhead .mtime{border-left:none}
   .mhead select{background:#0a4787;color:#fff;border:none;font-weight:700;font-size:16px;flex:1;min-width:0}
   .mhead select option{color:#000;background:#fff}
   .mtime,.mage{padding:4px 8px;font-weight:600;border-left:1px solid #ffffff33;white-space:nowrap}
@@ -1402,7 +1404,22 @@ ${pts}
 
 // ================== PESTAÑA METAR ==================
 const MV = {code:null, raw:null, fetchedAt:0, timer:null};
-const STATIONS_MV = {SAWH:"Ushuaia", SAWE:"Río Grande"};
+// Aeropuertos de Argentina con METAR: código ICAO · localidad
+const AIRPORTS = [
+  ["Patagonia", [["SAWH","Ushuaia"],["SAWE","Río Grande"],["SAWG","Río Gallegos"],["SAWC","El Calafate"],["SAWU","Puerto Santa Cruz"],
+    ["SAWJ","Puerto San Julián"],["SAWD","Puerto Deseado"],["SAWP","Perito Moreno"],["SAVC","Comodoro Rivadavia"],["SAVT","Trelew"],
+    ["SAVY","Puerto Madryn"],["SAVE","Esquel"],["SAVV","Viedma"],["SAZS","Bariloche"],["SAZY","San Martín de los Andes (Chapelco)"],["SAZN","Neuquén"]]],
+  ["Buenos Aires y La Pampa", [["SABE","Aeroparque, Buenos Aires"],["SAEZ","Ezeiza, Buenos Aires"],["SADF","San Fernando, Buenos Aires"],["SADP","El Palomar, Buenos Aires"],
+    ["SADL","La Plata"],["SAZM","Mar del Plata"],["SAZV","Villa Gesell"],["SAZT","Tandil"],["SAZB","Bahía Blanca"],["SAZH","Tres Arroyos"],
+    ["SAAJ","Junín"],["SAZR","Santa Rosa"],["SAZG","General Pico"]]],
+  ["Centro y Cuyo", [["SACO","Córdoba"],["SAOC","Río Cuarto"],["SAOU","San Luis"],["SAME","Mendoza"],["SAMR","San Rafael"],["SAMM","Malargüe"],["SANU","San Juan"]]],
+  ["Litoral", [["SAAR","Rosario"],["SAAV","Santa Fe"],["SAAP","Paraná"],["SATR","Reconquista"],["SAAG","Gualeguaychú"],["SAAC","Concordia"],
+    ["SARC","Corrientes"],["SARL","Paso de los Libres"],["SARE","Resistencia"],["SARF","Formosa"],["SARP","Posadas"],["SARI","Puerto Iguazú"]]],
+  ["Norte", [["SASA","Salta"],["SASJ","Jujuy"],["SANT","Tucumán"],["SANE","Santiago del Estero"],["SANC","Catamarca"],["SANL","La Rioja"]]]
+];
+const AIRPORT_NAME = Object.fromEntries(AIRPORTS.flatMap(g=>g[1]));
+const apLabel = c => `${c} · ${AIRPORT_NAME[c] || "otro aeropuerto"}`;
+const BASE_IDS = ["SAWH","SAWE"];   // los que usan "Ahora" y la corrección local
 function parseMetar(arr, code){
   if(!Array.isArray(arr)) return null;
   const obs = arr.filter(o=>o.icaoId===code).sort((a,b)=>(b.obsTime||0)-(a.obsTime||0))[0];
@@ -1430,10 +1447,11 @@ function parseMetarText(raw, icao){
 
 // Servidor propio en Cloudflare (se completa cuando Adrián lo cree). Ej: "https://metar-windsurf.adratler.workers.dev"
 const WORKER_URL = "https://metar-windsurf.adriandratler.workers.dev/";
+function wantedIds(){ const s=new Set(BASE_IDS); if(MV.code) s.add(MV.code); return [...s]; }
 async function fetchFromWorker(kind){
   if(!WORKER_URL) return null;
   try{ const ctl=new AbortController(); const tm=setTimeout(()=>ctl.abort(),8000);
-    const r=await fetch(WORKER_URL+"?t="+kind+"&_="+Date.now(),{cache:"no-store",signal:ctl.signal}); clearTimeout(tm);
+    const r=await fetch(WORKER_URL+"?t="+kind+"&ids="+wantedIds().join(",")+"&_="+Date.now(),{cache:"no-store",signal:ctl.signal}); clearTimeout(tm);
     if(!r.ok) return null; const j=await r.json(); if(!Array.isArray(j)||!j.length) return null;
     if(kind==="taf" && !j[0].rawTAF) return null;          // asegurarse de que sea TAF
     if(kind==="metar" && !j[0].icaoId) return null;
@@ -1485,7 +1503,7 @@ async function getTafData(){
 function newestAgeMin(arr){ if(!Array.isArray(arr)||!arr.length) return Infinity; return (Date.now()/1000-Math.max(...arr.map(o=>o.obsTime||0)))/60; }
 async function getMetarData(){
   const w = await fetchFromWorker("metar");
-  if(w){ try{ localStorage.setItem("vmtdf_metarcache", JSON.stringify(w)); }catch(e){} return w; }
+  if(w){ try{ localStorage.setItem("vmtdf_metarcache", JSON.stringify(w.filter(o=>BASE_IDS.includes(o.icaoId)))); }catch(e){} return w; }
   let j = await loadLocalJSON("metar.json");
   if(newestAgeMin(j) > 75){
     const live = (await fetchFromIEM()) || (await fetchMetarLive());
@@ -1554,16 +1572,19 @@ function gaugeSvg(spd, gst){
   return s+`</svg>`;
 }
 async function openMetarTab(){
-  if(!MV.code) MV.code = (state.data && state.data.spot.metar) || "SAWH";
+  if(!MV.code) MV.code = store.get("mvcode", null) || (state.data && state.data.spot.metar) || "SAWH";
   renderMetarTab();
   await refreshMetar();
 }
 function renderMetarTab(){
   const el=$("#metbody"); if(!el) return;
-  const sel = Object.entries(STATIONS_MV).map(([k,v])=>`<option value="${k}" ${k===MV.code?"selected":""}>${v}</option>`).join("");
+  const opt = c => `<option value="${c}" ${c===MV.code?"selected":""}>${escH(apLabel(c))}</option>`;
+  const sel = (AIRPORT_NAME[MV.code] ? "" : `<optgroup label="Elegido">${opt(MV.code)}</optgroup>`)
+    + AIRPORTS.map(([g,list])=>`<optgroup label="${g}">${list.map(([c])=>opt(c)).join("")}</optgroup>`).join("")
+    + `<optgroup label="Otro"><option value="__other">✏️ Escribir otro código ICAO…</option></optgroup>`;
   const list = Array.isArray(MV.raw) ? MV.raw.filter(o=>o.icaoId===MV.code).sort((a,b)=>b.obsTime-a.obsTime) : [];
   const o = list[0];
-  if(!o){ el.innerHTML = `<div class="mhead"><select id="mvsel">${sel}</select></div><div class="mempty">${location.protocol.startsWith("http")?"Todavía no hay METAR disponible para este aeropuerto.":"El METAR se ve cuando la app está publicada en GitHub."}</div>`; $("#mvsel").onchange=e=>{MV.code=e.target.value; renderMetarTab();}; return; }
+  if(!o){ el.innerHTML = `<div class="mhead"><select id="mvsel" class="mvsel">${sel}</select></div><div class="mempty">${!location.protocol.startsWith("http")?"El METAR se ve cuando la app está publicada en GitHub.":MV.loading?"Buscando el METAR…":"Este aeropuerto no tiene METAR de las últimas 3 horas (algunos aeropuertos chicos solo informan de día o no informan)."}</div>`; $("#mvsel").onchange=mvChange; return; }
   const age = Math.round((Date.now()/1000-o.obsTime)/60);
   const hora = new Date(o.obsTime*1000).toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit",hourCycle:"h23",timeZone:"America/Argentina/Ushuaia"});
   const dirTxt = typeof o.wdir==="number" ? `${o.wdir}° · ${card(o.wdir)}` : (o.wdir==="VRB"?"variable":"–");
@@ -1573,7 +1594,7 @@ function renderMetarTab(){
   const tile=(top,topBg,topFg,bottom)=>`<div class="mtile"><div class="mtop" style="background:${topBg};color:${topFg}">${top}</div><div class="mbot">${bottom}</div></div>`;
   const checkedAgo = MV.fetchedAt ? Math.max(0,Math.round((Date.now()-MV.fetchedAt)/60000)) : null;
   el.innerHTML = `
-    <div class="mhead"><select id="mvsel">${sel}</select><div class="mtime">${hora} h</div><div class="mage">hace ${age>=60?Math.floor(age/60)+" h "+(age%60)+" min":age+" min"}</div></div>
+    <div class="mhead"><select id="mvsel" class="mvsel">${sel}</select><div class="mtime">${hora} h</div><div class="mage">hace ${age>=60?Math.floor(age/60)+" h "+(age%60)+" min":age+" min"}</div></div>
     <div class="mtiles">
       ${tile(`${Math.round(o.wspd)} kt`, windColor(o.wspd), textOn(o.wspd), dirTxt)}
       ${tile(o.wgst?`${Math.round(o.wgst)} kt`:"–", o.wgst?windColor(o.wgst):"#1d4f8f", o.wgst?textOn(o.wgst):"#fff", "Ráfagas")}
@@ -1587,7 +1608,18 @@ function renderMetarTab(){
       return `<div class="mrow"><span>${h} h</span><span class="mw" style="background:${windColor(x.wspd)};color:${textOn(x.wspd)}">${Math.round(x.wspd)}${x.wgst?`G${Math.round(x.wgst)}`:""} kt</span><span>${typeof x.wdir==="number"?arrowSvg(x.wdir,16,"#fff")+" "+card(x.wdir):"VRB"}</span></div>`;}).join("")}</div>`:""}
     <div class="mraw">${escH(o.rawOb||"")}</div>
     <div class="mfoot">Se actualiza solo: la app revisa cada 3 min${checkedAgo!=null?` · última revisión hace ${checkedAgo} min`:""}.</div>`;
-  $("#mvsel").onchange=e=>{ MV.code=e.target.value; renderMetarTab(); };
+  $("#mvsel").onchange=mvChange;
+}
+async function mvChange(e){
+  let c = e.target.value;
+  if(c==="__other"){
+    const t = (prompt("Escribí el código ICAO del aeropuerto (4 letras, por ejemplo SABE):")||"").trim().toUpperCase();
+    if(!/^[A-Z0-9]{4}$/.test(t)){ renderMetarTab(); return; }
+    c = t;
+  }
+  MV.code = c; store.set("mvcode", c);
+  MV.loading = true; renderMetarTab();
+  await refreshMetar(); MV.loading = false; renderMetarTab();
 }
 
 startAutoRefresh();
