@@ -254,6 +254,7 @@
     <div id="wmap"></div>
     <canvas id="wmbg"></canvas><canvas id="wmfx"></canvas>
     <div id="wmmsg" style="display:none"></div>
+    <button class="wmbtn" id="wmsat" style="bottom:86px" title="Ver imagen satelital" aria-label="Cambiar entre mapa e imagen satelital">🛰️</button>
     <button class="wmbtn" id="wmloc" title="Ir a mi ubicación" aria-label="Ir a mi ubicación">◎</button>
   </div>
   <div class="wmbar">
@@ -1012,7 +1013,7 @@ function applyTheme(t){ document.body.classList.toggle("dark",t==="dark"); $("#t
   $("#themebtn").title = t==="dark"?"Pasar a modo diurno":"Pasar a modo nocturno"; }
 state.theme = store.get("theme", (window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light");
 applyTheme(state.theme);
-$("#themebtn").onclick=()=>{ state.theme = state.theme==="dark"?"light":"dark"; store.set("theme",state.theme); applyTheme(state.theme); if(WM.tiles){ WM.tiles.setUrl(tileUrl()); WM.labels.setUrl(labelUrl()); } if(SS.tiles) SS.tiles.setUrl(tileUrl()); };
+$("#themebtn").onclick=()=>{ state.theme = state.theme==="dark"?"light":"dark"; store.set("theme",state.theme); applyTheme(state.theme); if(WM.tiles){ WM.tiles.setUrl(wmTileUrl()); WM.labels.setUrl(wmLabelUrl()); } if(SS.tiles) SS.tiles.setUrl(tileUrl()); };
 // ================== MAPA DE VIENTO ==================
 const LEAFLET_JS="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
 const LEAFLET_CSS="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
@@ -1041,17 +1042,28 @@ function loadLeaflet(){
 const ESRI="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
 function tileUrl(){ return ESRI+(state.theme==="dark"?"World_Dark_Gray_Base":"World_Light_Gray_Base")+"/MapServer/tile/{z}/{y}/{x}"; }
 function labelUrl(){ return ESRI+(state.theme==="dark"?"World_Dark_Gray_Reference":"World_Light_Gray_Reference")+"/MapServer/tile/{z}/{y}/{x}"; }
+// Mapa de viento: base común o satelital (elección del usuario, se recuerda)
+let WM_SAT = store.get("mapsat", false);
+const SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+const SAT_LBL = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
+const wmTileUrl = () => WM_SAT ? SAT_URL : tileUrl();
+const wmLabelUrl = () => WM_SAT ? SAT_LBL : labelUrl();
+const wmBgOpacity = () => WM_SAT ? 0.45 : 1;   // sobre la foto satelital, los colores del viento van semitransparentes
+function wmSatBtn(){ const b=$("#wmsat"); if(b){ b.textContent = WM_SAT ? "🗺️" : "🛰️"; b.title = WM_SAT ? "Ver mapa común" : "Ver imagen satelital"; } }
 function wmMsg(t){ const e=$("#wmmsg"); e.textContent=t||""; e.style.display=t?"":"none"; }
 async function openMap(){
   try{ await loadLeaflet(); }catch(e){ wmMsg("No se pudo cargar el mapa: hace falta conexión a internet."); return; }
   const spot = allSpots().find(s=>s.id===state.spot)||SPOTS[0];
   if(!WM.map){
     WM.map = L.map("wmap",{zoomControl:false, worldCopyJump:true, minZoom:2}).setView([spot.lat,spot.lon], 9);
-    WM.tiles = L.tileLayer(tileUrl(),{maxZoom:18,maxNativeZoom:16,attribution:'© Esri · © OpenStreetMap · Open-Meteo'}).addTo(WM.map);
+    WM.tiles = L.tileLayer(wmTileUrl(),{maxZoom:18,maxNativeZoom:16,attribution:'© Esri · © OpenStreetMap · Open-Meteo'}).addTo(WM.map);
     const wp=WM.map.createPane("wind"); wp.style.zIndex=450; wp.style.pointerEvents="none";
     wp.appendChild($("#wmbg")); wp.appendChild($("#wmfx"));
     const lp=WM.map.createPane("labels"); lp.style.zIndex=550; lp.style.pointerEvents="none";
-    WM.labels = L.tileLayer(labelUrl(),{pane:"labels",maxZoom:18,maxNativeZoom:16}).addTo(WM.map);
+    WM.labels = L.tileLayer(wmLabelUrl(),{pane:"labels",maxZoom:18,maxNativeZoom:16}).addTo(WM.map);
+    wmSatBtn();
+    $("#wmsat").onclick = ()=>{ WM_SAT=!WM_SAT; store.set("mapsat",WM_SAT); WM.tiles.setUrl(wmTileUrl()); WM.labels.setUrl(wmLabelUrl()); wmSatBtn();
+      if($("#wmbg").style.opacity!=="0") $("#wmbg").style.opacity=wmBgOpacity(); };
     WM.map.createPane("spots").style.zIndex=650;
     WM.markers = L.layerGroup().addTo(WM.map);
     WM.map.on("movestart zoomstart", ()=>{ stopAnim(); $("#wmbg").style.opacity=0; $("#wmfx").style.opacity=0; });
@@ -1232,7 +1244,7 @@ function buildField(){
     const [R,G,B]=hex2rgb(scaleColor(Ly.scale,v)); img.data[k*4]=R; img.data[k*4+1]=G; img.data[k*4+2]=B; img.data[k*4+3]=Ly.key==="P"?150:115; }
   octx.putImageData(img,0,0);
   const bg=$("#wmbg").getContext("2d"); bg.clearRect(0,0,W,H); bg.imageSmoothingEnabled=true; bg.drawImage(off,0,0,cols,rows,0,0,(cols)*step,(rows)*step);
-  $("#wmbg").style.opacity=1; $("#wmfx").style.opacity=1;
+  $("#wmbg").style.opacity=wmBgOpacity(); $("#wmfx").style.opacity=1;
   const n=Math.min(2200, Math.round(W*H/220));
   WM.parts=[...Array(n)].map(()=>newPart());
 }
